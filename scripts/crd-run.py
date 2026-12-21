@@ -20,9 +20,11 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 import warnings
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from typing import Any
 
 # -----------------------
@@ -933,14 +935,30 @@ def _copy_and_verify_publish_artifacts(
     max_attempts: int = PUBLISH_MAX_ATTEMPTS,
     retry_delay_seconds: int = PUBLISH_RETRY_DELAY_SECONDS,
     integrity_check: str = PUBLISH_INTEGRITY_CHECK_BASIC,
+    *,
+    process_info_dirs: tuple[str, str] | None = None,
 ) -> None:
     last_error = None
     for attempt in range(1, max_attempts + 1):
         try:
             lg.info("Publish copy/verify attempt %d/%d.", attempt, max_attempts)
-            for kind, src, dst in artifacts:
-                _copy_publish_artifact(kind, src, dst, lg)
-            _verify_publish_artifacts(artifacts, lg, integrity_check)
+            with ExitStack() as stack:
+                attempt_artifacts = artifacts
+                if process_info_dirs is not None:
+                    src, dst = process_info_dirs
+                    if os.path.realpath(src) != os.path.realpath(dst):
+                        snapshot_dir = stack.enter_context(
+                            tempfile.TemporaryDirectory(
+                                prefix=".publish-", dir=os.path.dirname(src)
+                            )
+                        )
+                        snapshot = os.path.join(snapshot_dir, "process_info")
+                        # The shell and Python keep writing to these logs during publish.
+                        shutil.copytree(src, snapshot)
+                        attempt_artifacts = [("tree", snapshot, dst), *artifacts]
+                for kind, src, dst in attempt_artifacts:
+                    _copy_publish_artifact(kind, src, dst, lg)
+                _verify_publish_artifacts(attempt_artifacts, lg, integrity_check)
             return
         except Exception as e:
             last_error = e
@@ -2875,11 +2893,6 @@ def main(
     dst_out = os.path.join(out_root_and_dir, f"{output_name}.{output_format}")
     publish_artifacts = [
         (
-            "tree",
-            os.path.join(base_dir, "process_info"),
-            os.path.join(out_root_and_dir, "process_info"),
-        ),
-        (
             "file",
             os.path.join(base_dir, "process.yml"),
             os.path.join(out_root_and_dir, "process.yml"),
@@ -2921,6 +2934,7 @@ def main(
         integrity_check=param_config.get(
             "publish_integrity_check", PUBLISH_INTEGRITY_CHECK_BASIC
         ),
+        process_info_dirs=(logs_dir, os.path.join(out_root_and_dir, "process_info")),
     )
 
     publish_logger.info(
