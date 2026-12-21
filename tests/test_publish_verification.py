@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import logging
 import sys
@@ -101,6 +102,57 @@ def test_copy_and_verify_publish_artifacts_retries_transient_failure(
 
     assert attempts["count"] == 2
     assert dst.read_text(encoding="utf-8") == "published content"
+
+
+@pytest.mark.parametrize("allow_hardlinks", [True, False])
+def test_publish_verifies_snapshot_while_process_logs_keep_growing(
+    tmp_path, monkeypatch, allow_hardlinks
+):
+    crd_run = _load_crd_run_module()
+    logger = logging.Logger("test_publish_live_logs", level=logging.INFO)
+    logs = tmp_path / "run" / "process_info"
+    logs.mkdir(parents=True)
+    archive = tmp_path / "archive" / "process_info"
+    catalog = logs.parent / "catalog.parquet"
+    catalog.write_bytes(b"catalog data")
+
+    if not allow_hardlinks:
+        def reject_hardlink(src, dst):
+            raise OSError(errno.EXDEV, "simulated cross-device link")
+
+        monkeypatch.setattr(crd_run.os, "link", reject_hardlink)
+
+    handlers = []
+    for name in ("process.log", "pipeline.log"):
+        handler = logging.FileHandler(logs / name, encoding="utf-8")
+        logger.addHandler(handler)
+        handlers.append(handler)
+
+    try:
+        logger.info("before publish")
+        crd_run._copy_and_verify_publish_artifacts(
+            [("file", str(catalog), str(archive.parent / catalog.name))],
+            logger,
+            max_attempts=1,
+            integrity_check=crd_run.PUBLISH_INTEGRITY_CHECK_CHECKSUM,
+            process_info_dirs=(str(logs), str(archive)),
+        )
+        logger.info("after publish")
+    finally:
+        for handler in handlers:
+            handler.close()
+
+    for name in ("process.log", "pipeline.log"):
+        published = (archive / name).read_text(encoding="utf-8")
+        live = (logs / name).read_text(encoding="utf-8")
+        assert "before publish" in published
+        assert "before publish" in live
+        assert "Publish verification passed" in live
+        assert "after publish" in live
+        assert live.startswith(published)
+        assert "after publish" not in published
+    assert (archive.parent / catalog.name).read_bytes() == b"catalog data"
+    assert not list(logs.parent.glob(".publish-*"))
 
 
 def test_runtime_param_config_accepts_publish_integrity_check():
